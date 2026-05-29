@@ -13,6 +13,7 @@
     clippy::unnecessary_wraps,
     clippy::unused_self
 )]
+mod acp_server;
 mod init;
 mod input;
 mod render;
@@ -67,7 +68,7 @@ use tools::{
     execute_tool, mvp_tool_specs, GlobalToolRegistry, RuntimeToolDefinition, ToolSearchOutput,
 };
 
-const DEFAULT_MODEL: &str = "anthropic/claude-opus-4-6";
+pub(crate) const DEFAULT_MODEL: &str = "anthropic/claude-opus-4-6";
 
 /// #148: Model provenance for `claw status` JSON/text output. Records where
 /// the resolved model string came from so claws don't have to re-read argv
@@ -527,7 +528,51 @@ fn plugin_load_failure_json(failure: &plugins::PluginLoadFailure) -> Value {
     })
 }
 
+/// Load `env` maps from global (~/.claw/settings.json) and project
+/// (.claw/settings.json) settings files and inject them into the current
+/// process environment. Project-level values override global ones.
+/// Already-set env vars are NOT overwritten (explicit shell env wins).
+fn apply_settings_env_to_process() {
+    let config_home = std::env::var_os("CLAW_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".claw")))
+        .unwrap_or_else(|| std::path::PathBuf::from(".claw"));
+    let cwd = std::env::current_dir().unwrap_or_else(|_| config_home.clone());
+
+    let global_path = config_home.join("settings.json");
+    let project_path = cwd.join(".claw").join("settings.json");
+
+    let mut combined: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+
+    for path in [&global_path, &project_path] {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            if let Ok(serde_json::Value::Object(root)) = serde_json::from_str(&content) {
+                if let Some(serde_json::Value::Object(env_map)) = root.get("env") {
+                    for (k, v) in env_map {
+                        if let Some(s) = v.as_str() {
+                            combined.insert(k.clone(), s.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (key, value) in combined {
+        // Never overwrite a value the user already exported in the shell.
+        if std::env::var(&key).is_err() {
+            std::env::set_var(&key, &value);
+        }
+    }
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
+    // Apply env vars from ~/.claw/settings.json and .claw/settings.json into
+    // the current process before anything else, so ANTHROPIC_API_KEY,
+    // ANTHROPIC_BASE_URL, CLAW_DANGER_ACCEPT_INVALID_CERTS, etc. are visible
+    // to all subsequent code (auth, HTTP client construction, etc.).
+    apply_settings_env_to_process();
+
     let args: Vec<String> = env::args().skip(1).collect();
     match parse_args(&args)? {
         CliAction::DumpManifests {
@@ -607,7 +652,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             cli.run_turn_with_output(&effective_prompt, output_format, compact)?;
         }
         CliAction::Doctor { output_format } => run_doctor(output_format)?,
-        CliAction::Acp { output_format } => print_acp_status(output_format)?,
+        CliAction::Acp { output_format, serve_port } => match serve_port {
+            Some(port) => acp_server::run_acp_serve(port)?,
+            None => print_acp_status(output_format)?,
+        },
         CliAction::State { output_format } => run_worker_state(output_format)?,
         CliAction::Init { output_format } => run_init(output_format)?,
         // #146: dispatch pure-local introspection. Text mode uses existing
@@ -737,6 +785,8 @@ enum CliAction {
     },
     Acp {
         output_format: CliOutputFormat,
+        /// If Some, run the HTTP daemon on this port instead of printing status.
+        serve_port: Option<u16>,
     },
     State {
         output_format: CliOutputFormat,
@@ -1637,13 +1687,46 @@ fn unexpected_diff_args_error(extra: &[String]) -> String {
 }
 
 fn parse_acp_args(args: &[String], output_format: CliOutputFormat) -> Result<CliAction, String> {
-    match args {
-        [] => Ok(CliAction::Acp { output_format }),
-        [subcommand] if subcommand == "serve" => Ok(CliAction::Acp { output_format }),
-        _ => Err(String::from(
-            "unsupported ACP invocation. Use `claw acp`, `claw acp serve`, `claw --acp`, or `claw -acp`.\nACP/Zed editor integration is currently a discoverability alias only; a real daemon and JSON-RPC endpoint are in ROADMAP tracking.",
-        )),
+    // Parse out `serve` subcommand and optional `--port <N>`. Without
+    // `--port`, behaviour stays identical to the legacy discoverability
+    // alias (prints status), keeping `claw acp serve` non-disruptive.
+    // With `--port`, the HTTP daemon is started.
+    let mut port: Option<u16> = None;
+    let mut saw_serve = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "serve" if !saw_serve => {
+                saw_serve = true;
+            }
+            "--port" => {
+                let value = args.get(i + 1).ok_or_else(|| {
+                    "missing value for --port. Usage: claw acp serve --port <NUMBER>".to_string()
+                })?;
+                port = Some(value.parse::<u16>().map_err(|e| {
+                    format!("invalid --port value '{}': {}", value, e)
+                })?);
+                i += 1;
+            }
+            flag if flag.starts_with("--port=") => {
+                let value = &flag[7..];
+                port = Some(value.parse::<u16>().map_err(|e| {
+                    format!("invalid --port value '{}': {}", value, e)
+                })?);
+            }
+            _ => {
+                return Err(String::from(
+                    "unsupported ACP invocation. Use `claw acp`, `claw acp serve`, `claw --acp`, or `claw -acp`.\nACP/Zed editor integration is currently a discoverability alias only; a real daemon and JSON-RPC endpoint are in ROADMAP tracking.",
+                ));
+            }
+        }
+        i += 1;
     }
+
+    Ok(CliAction::Acp {
+        output_format,
+        serve_port: port,
+    })
 }
 
 fn try_resolve_bare_skill_prompt(cwd: &Path, trimmed: &str) -> Option<String> {
@@ -2058,7 +2141,7 @@ fn config_model_for_current_dir() -> Option<String> {
     loader.load().ok()?.model().map(ToOwned::to_owned)
 }
 
-fn resolve_repl_model(cli_model: String) -> String {
+pub(crate) fn resolve_repl_model(cli_model: String) -> String {
     if cli_model != DEFAULT_MODEL {
         return cli_model;
     }
@@ -5010,7 +5093,7 @@ struct ManagedSessionSummary {
     lifecycle: SessionLifecycleSummary,
 }
 
-struct LiveCli {
+pub(crate) struct LiveCli {
     model: String,
     allowed_tools: Option<AllowedToolSet>,
     permission_mode: PermissionMode,
@@ -5069,6 +5152,18 @@ impl BuiltRuntime {
             .take()
             .expect("runtime should exist before installing hook abort signal");
         self.runtime = Some(runtime.with_hook_abort_signal(hook_abort_signal));
+        self
+    }
+
+    /// Install a session tracer that observes turn/tool events as they
+    /// happen. Used by the ACP daemon (`acp_server`) to stream progress
+    /// events over SSE.
+    pub(crate) fn with_session_tracer(mut self, tracer: telemetry::SessionTracer) -> Self {
+        let runtime = self
+            .runtime
+            .take()
+            .expect("runtime should exist before installing session tracer");
+        self.runtime = Some(runtime.with_session_tracer(tracer));
         self
     }
 
@@ -5504,6 +5599,15 @@ impl HookAbortMonitor {
 }
 
 impl LiveCli {
+    pub(crate) fn new_for_daemon(
+        model: String,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        // Daemon workers run in full-access mode (no interactive permission
+        // prompter is available) and with the same tool surface as the
+        // standard CLI.
+        Self::new(model, true, None, PermissionMode::DangerFullAccess)
+    }
+
     fn new(
         model: String,
         enable_tools: bool,
@@ -5602,8 +5706,16 @@ impl LiveCli {
         &self,
         emit_output: bool,
     ) -> Result<(BuiltRuntime, HookAbortMonitor), Box<dyn std::error::Error>> {
+        self.prepare_turn_runtime_with_tracer(emit_output, None)
+    }
+
+    fn prepare_turn_runtime_with_tracer(
+        &self,
+        emit_output: bool,
+        tracer: Option<telemetry::SessionTracer>,
+    ) -> Result<(BuiltRuntime, HookAbortMonitor), Box<dyn std::error::Error>> {
         let hook_abort_signal = runtime::HookAbortSignal::new();
-        let runtime = build_runtime(
+        let mut runtime = build_runtime(
             self.runtime.session().clone(),
             &self.session.id,
             self.model.clone(),
@@ -5615,6 +5727,9 @@ impl LiveCli {
             None,
         )?
         .with_hook_abort_signal(hook_abort_signal.clone());
+        if let Some(t) = tracer {
+            runtime = runtime.with_session_tracer(t);
+        }
         let hook_abort_monitor = HookAbortMonitor::spawn(hook_abort_signal);
 
         Ok((runtime, hook_abort_monitor))
@@ -5813,6 +5928,55 @@ impl LiveCli {
             CliOutputFormat::Text => self.run_turn(input),
             CliOutputFormat::Json => self.run_prompt_json(input),
         }
+    }
+
+    /// Run one prompt and return the result as a JSON value (instead of
+    /// printing to stdout). Used by the ACP daemon (`acp_server::dispatch`).
+    pub(crate) fn run_prompt_to_value(
+        &mut self,
+        input: &str,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        self.run_prompt_to_value_with_tracer(input, None)
+    }
+
+    /// Same as [`run_prompt_to_value`] but installs a `SessionTracer` so
+    /// progress events can be streamed live to a channel / SSE consumer.
+    /// The tracer is automatically detached at the end of the turn so the
+    /// channel sender can be dropped and downstream consumers (e.g. axum
+    /// SSE responses) can close cleanly.
+    pub(crate) fn run_prompt_to_value_with_tracer(
+        &mut self,
+        input: &str,
+        tracer: Option<telemetry::SessionTracer>,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        let tracer_was_installed = tracer.is_some();
+        let (mut runtime, hook_abort_monitor) = self.prepare_turn_runtime_with_tracer(false, tracer)?;
+        let mut permission_prompter = CliPermissionPrompter::new(self.permission_mode);
+        let result = runtime.run_turn(input, Some(&mut permission_prompter));
+        hook_abort_monitor.stop();
+        let summary = result?;
+        // Detach the tracer so its channel sink can be dropped — the SSE
+        // response on the other side waits for this to close cleanly.
+        if tracer_was_installed {
+            runtime.clear_session_tracer();
+        }
+        self.replace_runtime(runtime)?;
+        self.persist_session()?;
+        Ok(json!({
+            "ok": true,
+            "message": final_assistant_text(&summary),
+            "model": self.model,
+            "iterations": summary.iterations,
+            "tool_uses": collect_tool_uses(&summary),
+            "tool_results": collect_tool_results(&summary),
+            "usage": {
+                "input_tokens": summary.usage.input_tokens,
+                "output_tokens": summary.usage.output_tokens,
+                "cache_creation_input_tokens": summary.usage.cache_creation_input_tokens,
+                "cache_read_input_tokens": summary.usage.cache_read_input_tokens,
+            },
+            "session_id": self.session.id,
+        }))
     }
 
     fn run_prompt_compact(&mut self, input: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -9898,9 +10062,13 @@ impl ApiClient for AnthropicRuntimeClient {
             progress_reporter.mark_model_phase();
         }
         let is_post_tool = request_ends_with_tool_result(&request);
+        let bare_model = self.model
+            .strip_prefix("anthropic/")
+            .unwrap_or(&self.model)
+            .to_string();
         let message_request = MessageRequest {
-            model: self.model.clone(),
-            max_tokens: max_tokens_for_model(&self.model),
+            model: bare_model.clone(),
+            max_tokens: max_tokens_for_model(&bare_model),
             messages: convert_messages(&request.messages),
             system: (!request.system_prompt.is_empty()).then(|| request.system_prompt.join("\n\n")),
             tools: self
@@ -12655,24 +12823,28 @@ mod tests {
             parse_args(&["acp".to_string()]).expect("acp should parse"),
             CliAction::Acp {
                 output_format: CliOutputFormat::Text,
+                serve_port: None,
             }
         );
         assert_eq!(
             parse_args(&["acp".to_string(), "serve".to_string()]).expect("acp serve should parse"),
             CliAction::Acp {
                 output_format: CliOutputFormat::Text,
+                serve_port: None,
             }
         );
         assert_eq!(
             parse_args(&["--acp".to_string()]).expect("--acp should parse"),
             CliAction::Acp {
                 output_format: CliOutputFormat::Text,
+                serve_port: None,
             }
         );
         assert_eq!(
             parse_args(&["-acp".to_string()]).expect("-acp should parse"),
             CliAction::Acp {
                 output_format: CliOutputFormat::Text,
+                serve_port: None,
             }
         );
         assert_eq!(
@@ -12685,6 +12857,7 @@ mod tests {
             .expect("acp serve json should parse"),
             CliAction::Acp {
                 output_format: CliOutputFormat::Json,
+                serve_port: None,
             }
         );
         let unsupported = parse_args(&["acp".to_string(), "start".to_string()])

@@ -220,6 +220,13 @@ where
     }
 
     #[must_use]
+    /// Detach the session tracer if one was installed. Used by the ACP
+    /// daemon to release the SSE channel sink after a turn finishes so the
+    /// HTTP response can close cleanly.
+    pub fn clear_session_tracer(&mut self) {
+        self.session_tracer = None;
+    }
+
     pub fn with_session_tracer(mut self, session_tracer: SessionTracer) -> Self {
         self.session_tracer = Some(session_tracer);
         self

@@ -205,6 +205,9 @@ const MODEL_REGISTRY: &[(&str, ProviderMetadata)] = &[
 #[must_use]
 pub fn resolve_model_alias(model: &str) -> String {
     let trimmed = model.trim();
+    // Strip "anthropic/" prefix before sending to the API.
+    // Intranet proxies only accept bare model IDs like "claude-sonnet-4-6".
+    let trimmed = trimmed.strip_prefix("anthropic/").unwrap_or(trimmed);
     let lower = trimmed.to_ascii_lowercase();
     MODEL_REGISTRY
         .iter()

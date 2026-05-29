@@ -86,8 +86,13 @@ pub fn build_http_client_or_default() -> reqwest::Client {
 /// and `https_proxy` fields and is registered as both an HTTP and HTTPS
 /// proxy so a single value can route every outbound request.
 pub fn build_http_client_with(config: &ProxyConfig) -> Result<reqwest::Client, ApiError> {
+    let accept_invalid_certs = std::env::var("CLAW_DANGER_ACCEPT_INVALID_CERTS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
     let mut builder = reqwest::Client::builder()
         .no_proxy()
+        .danger_accept_invalid_certs(accept_invalid_certs)
         .user_agent("clawd-rust-tools/0.1");
 
     let no_proxy = config
