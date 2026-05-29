@@ -5608,6 +5608,41 @@ impl LiveCli {
         Self::new(model, true, None, PermissionMode::DangerFullAccess)
     }
 
+    /// Build a daemon LiveCli that resumes an existing on-disk session
+    /// instead of creating a fresh one. Used by the ACP daemon to recover
+    /// a named worker's conversation history across daemon restarts.
+    ///
+    /// `session_reference` is the internal claw session id (e.g.
+    /// `session-1780049235455-0`) that was previously persisted under
+    /// `.claw/sessions/<workspace-hash>/<id>.jsonl`.
+    pub(crate) fn new_for_daemon_resume(
+        model: String,
+        session_reference: &str,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let system_prompt = build_system_prompt(&model)?;
+        let (handle, loaded_session) = load_session_reference(session_reference)?;
+        let runtime = build_runtime(
+            loaded_session.with_persistence_path(handle.path.clone()),
+            &handle.id,
+            model.clone(),
+            system_prompt.clone(),
+            true,
+            true,
+            None,
+            PermissionMode::DangerFullAccess,
+            None,
+        )?;
+        Ok(Self {
+            model,
+            allowed_tools: None,
+            permission_mode: PermissionMode::DangerFullAccess,
+            system_prompt,
+            runtime,
+            session: handle,
+            prompt_history: Vec::new(),
+        })
+    }
+
     fn new(
         model: String,
         enable_tools: bool,

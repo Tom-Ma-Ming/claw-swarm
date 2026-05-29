@@ -54,6 +54,12 @@ struct DispatchRequest {
     model: Option<String>,
     #[serde(default)]
     session_id: Option<String>,
+    /// If provided AND this is the first dispatch for `session_id` since the
+    /// daemon started, build LiveCli by resuming the on-disk claw session
+    /// with this id (e.g. `session-1780049235455-0`) so conversation history
+    /// survives daemon restarts.
+    #[serde(default)]
+    resume_from: Option<String>,
 }
 
 /// A TelemetrySink that forwards every recorded event to an mpsc channel.
@@ -125,17 +131,19 @@ async fn dispatch_handler(
         .clone()
         .unwrap_or_else(|| state.default_model.clone());
     let prompt = req.prompt.clone();
+    let resume_from = req.resume_from.clone();
 
     eprintln!(
-        "[acp] dispatch session={} model={} prompt={:?}",
+        "[acp] dispatch session={} model={} resume_from={:?} prompt={:?}",
         session_id,
         model,
+        resume_from,
         &prompt[..prompt.len().min(60)]
     );
 
     // Get-or-create the pooled session. Construction is blocking (Tokio
     // runtime creation inside LiveCli) so we offload it.
-    let handle = match get_or_create_session(&state, &session_id, &model).await {
+    let handle = match get_or_create_session(&state, &session_id, &model, resume_from.as_deref()).await {
         Ok(h) => h,
         Err(err) => {
             let (tx, rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
@@ -213,19 +221,36 @@ async fn get_or_create_session(
     state: &AppState,
     id: &str,
     model: &str,
+    resume_from: Option<&str>,
 ) -> Result<SessionHandle, String> {
     let mut sessions = state.sessions.lock().await;
     if let Some(handle) = sessions.get(id) {
         return Ok(handle.clone());
     }
-    // Build the LiveCli (blocking).
+    // Build the LiveCli (blocking). If `resume_from` is provided, try to
+    // load the previous on-disk claw session; on any failure (file gone,
+    // corrupted, workspace mismatch) silently fall back to a fresh worker
+    // so a stale registry entry never blocks the dispatch.
     let model_owned = model.to_string();
-    let new_cli = tokio::task::spawn_blocking(move || {
+    let resume_owned = resume_from.map(str::to_string);
+    let new_cli = tokio::task::spawn_blocking(move || -> Result<LiveCli, String> {
+        if let Some(reference) = resume_owned.as_ref() {
+            match LiveCli::new_for_daemon_resume(model_owned.clone(), reference) {
+                Ok(cli) => {
+                    eprintln!("[acp] resumed from {reference}");
+                    return Ok(cli);
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[acp] resume_from={reference} failed ({e}); falling back to fresh worker"
+                    );
+                }
+            }
+        }
         LiveCli::new_for_daemon(model_owned).map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| format!("join error: {e}"))?
-    .map_err(|e| e)?;
+    .map_err(|e| format!("join error: {e}"))??;
 
     let handle = Arc::new(Mutex::new(new_cli));
     sessions.insert(id.to_string(), handle.clone());
