@@ -133,12 +133,12 @@ async fn dispatch_handler(
     let prompt = req.prompt.clone();
     let resume_from = req.resume_from.clone();
 
+    // Safe UTF-8 preview — slicing by raw byte index would panic on a
+    // non-ASCII character boundary (e.g. Chinese prompts).
+    let prompt_preview: String = prompt.chars().take(60).collect();
     eprintln!(
         "[acp] dispatch session={} model={} resume_from={:?} prompt={:?}",
-        session_id,
-        model,
-        resume_from,
-        &prompt[..prompt.len().min(60)]
+        session_id, model, resume_from, prompt_preview
     );
 
     // Get-or-create the pooled session. Construction is blocking (Tokio
